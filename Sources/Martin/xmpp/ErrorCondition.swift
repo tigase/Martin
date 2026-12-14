@@ -40,7 +40,7 @@ public enum ErrorCondition: String, LocalizedError {
     case not_authorized = "not-authorized"
     case payment_required = "payment-required"
     case policy_violation = "policy-violation"
-    case recipient_unavailable = "recipiend-unavailable"
+    case recipient_unavailable = "recipient-unavailable"
     case redirect
     case registration_required = "registration-required"
     case remote_server_not_found = "remote-server-not-found"
