@@ -24,7 +24,7 @@ import Combine
 import Network
 
 /**
- Implementation of a C2S XMPP connector based on the `Network.framework` (requires custom SSL/TLS implementation)
+ Implementation of a C2S XMPP connector based on the `Network.framework` (requires custom SSL/TLS implementation, unless `useNetworkFrameworkTLS` is enabled for direct TLS)
  */
 open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate {
     
@@ -46,6 +46,8 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
     private let networkStack = SocketConnector.NetworkStack();
 
     private var connection: NWConnection?;
+    private var fastOpen = false;
+    private var rejectedTrust: SecTrust?;
     
     public required init(context: Context) {
         self.userJid = context.connectionConfiguration.userJid;
@@ -138,29 +140,31 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
         
         self.currentEndpoint = endpoint;
         
+        let useNetworkFrameworkTLS = endpoint.proto == .XMPPS && options.useNetworkFrameworkTLS;
+        // Fast open writes the stream header before start(), which would have to go out as TLS early data.
+        fastOpen = options.enableTcpFastOpen && !useNetworkFrameworkTLS;
+        rejectedTrust = nil;
+        
         let tcpOptions = NWProtocolTCP.Options();
         tcpOptions.noDelay = options.tcpNoDelay;
         tcpOptions.disableAckStretching = options.tcpDisableAckStretching;
-        if options.enableTcpFastOpen {
+        if fastOpen {
             tcpOptions.enableFastOpen = true;
         }
         if let timeout = options.connectionTimeout {
             tcpOptions.connectionTimeout = Int(timeout);
         }
-        logger.debug("default tcp keepalive settings idle: \(tcpOptions.keepaliveIdle), count: \(tcpOptions.keepaliveCount), interval: \(tcpOptions.keepaliveInterval), enabled: \(tcpOptions.enableKeepalive)")
-        tcpOptions.keepaliveIdle = options.tcpKeepalive.idle;
-        tcpOptions.keepaliveCount = options.tcpKeepalive.count;
-        tcpOptions.keepaliveInterval = options.tcpKeepalive.interval;
-        tcpOptions.enableKeepalive = options.tcpKeepalive.enable;
-        logger.debug("set tcp keepalive settings idle: \(tcpOptions.keepaliveIdle), count: \(tcpOptions.keepaliveCount), interval: \(tcpOptions.keepaliveInterval), enabled: \(tcpOptions.enableKeepalive)")
-        let parameters = NWParameters(tls: nil, tcp: tcpOptions);
+        let parameters = NWParameters(tls: useNetworkFrameworkTLS ? networkFrameworkTLSOptions() : nil, tcp: tcpOptions);
         parameters.serviceClass = .responsiveData;
-        if options.enableTcpFastOpen {
+        if fastOpen {
             parameters.allowFastOpen = true;
         }
         connection = NWConnection(host: .name(endpoint.host, nil), port: .init(integerLiteral: UInt16(endpoint.port)), using: parameters);
         
-        if endpoint.proto == .XMPPS {
+        if useNetworkFrameworkTLS {
+            // The connection is already TLS, so STARTTLS must not run.
+            activeFeatures.insert(.TLS);
+        } else if endpoint.proto == .XMPPS {
             self.initTLSStack();
         }
                         
@@ -175,7 +179,7 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
                 that.state = .connected;
                 that.initiateParser();
                 that.scheduleRead();
-                if !that.options.enableTcpFastOpen {
+                if !that.fastOpen {
                     that.restartStream();
                 }
             case .preparing:
@@ -186,6 +190,11 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
                 }
             case .failed(_):
                 that.connection?.cancel();
+                if let trust = that.rejectedTrust {
+                    that.rejectedTrust = nil;
+                    that.state = .disconnected(.sslCertError(trust));
+                    return;
+                }
                 that.logger.debug("\(that.userJid) - establishing connection to:\(that.server, privacy: .auto(mask: .hash)) timed out!");
                 if let lastConnectionDetails = that.currentEndpoint as? SocketConnectorNetwork.Endpoint {
                     that.options.dnsResolver.markAsInvalid(for: that.server, host: lastConnectionDetails.host, port: lastConnectionDetails.port, for: 15 * 60.0);
@@ -210,7 +219,7 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
             print("better path found " + path.debugDescription)
         }
         
-        if options.enableTcpFastOpen {
+        if fastOpen {
             self.streamEvents.send(.streamStart);
         } else {
             connection?.start(queue: self.queue.queue);
@@ -219,22 +228,9 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
     
     private func scheduleRead() {
         self.connection?.receive(minimumIncompleteLength: 1, maximumLength: 4096 * 2, completion: { [weak self] data, context, complete, error in
-            guard let self else {
-                return;
-            }
-            let state = self.connection?.state;
-            self.logger.debug("read data: \(data), complete: \(complete), error: \(error), \(state)")
             if let data = data {
-                self.networkStack.read(data: data);
-            }
-            if complete {
-                self.logger.debug("connection closed by the server")
-                self.connection?.cancel();
-//                self?.logger.debug("updating state")
-//                self?.state = .disconnected(.none);
-//                self?.logger.debug("state updated")
-            } else {
-                self.scheduleRead();
+                self?.networkStack.read(data: data);
+                self?.scheduleRead();
             }
         })
     }
@@ -302,6 +298,37 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
         }
         networkStack.addProcessor(tlsProcessor);
         activeFeatures.insert(.TLS);
+    }
+    
+    private func networkFrameworkTLSOptions() -> NWProtocolTLS.Options {
+        let tlsOptions = NWProtocolTLS.Options();
+        let secOptions = tlsOptions.securityProtocolOptions;
+        sec_protocol_options_set_tls_server_name(secOptions, self.server);
+        sec_protocol_options_add_tls_application_protocol(secOptions, "xmpp-client");
+        
+        // .default keeps Network.framework's own validation against the server name.
+        let validator: ((SecTrust) -> Bool)?;
+        switch options.sslCertificateValidation {
+        case .default:
+            validator = nil;
+        case .fingerprint(let fingerprint):
+            let domain = self.server;
+            validator = { trust in SslCertificateValidator.validateSslCertificate(domain: domain, fingerprint: fingerprint, trust: trust) };
+        case .customValidator(let customValidator):
+            validator = customValidator;
+        }
+        
+        if let validator = validator {
+            sec_protocol_options_set_verify_block(secOptions, { [weak self] _, secTrust, complete in
+                let trust = sec_trust_copy_ref(secTrust).takeRetainedValue();
+                let valid = validator(trust);
+                if !valid {
+                    self?.rejectedTrust = trust;
+                }
+                complete(valid);
+            }, queue.queue);
+        }
+        return tlsOptions;
     }
     
     private func proceedTLS() {
@@ -372,7 +399,7 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
     public func send(_ data: StreamEvent, completion: WriteCompletion) {
         queue.async {
             guard self.state == .connected else {
-                if self.options.enableTcpFastOpen, let connection = self.connection, connection.state == .setup {
+                if self.fastOpen, let connection = self.connection, connection.state == .setup {
                     self.serialize(data, completion: completion);
                     self.logger.debug("starting NWConnection...");
                     connection.start(queue: self.queue.queue);
@@ -388,13 +415,7 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
     }
     
     public func write(data: Data, completion: WriteCompletion) {
-        let state = self.connection?.state;
-        switch (state) {
-        case .failed(_), .cancelled:
-            completion.completed(result: .failure(NetworkError.connectionFailed))
-        default:
-            self.connection?.send(content: data, completion: completion.sendCompletion)
-        }
+        self.connection?.send(content: data, completion: completion.sendCompletion)
     }
 
     public struct Endpoint: ConnectorEndpoint, CustomStringConvertible {
@@ -429,18 +450,13 @@ open class SocketConnectorNetwork: XMPPConnectorBase, Connector, NetworkDelegate
         public var enableTcpFastOpen: Bool = true;
         public var tcpNoDelay: Bool = true;
         public var tcpDisableAckStretching: Bool = true;
-        public var tcpKeepalive: TcpKeepalive = TcpKeepalive();
+        /// Uses Network.framework TLS (TLS 1.3, and post-quantum key exchange on iOS 26+) for direct TLS endpoints instead of a TLS network processor. STARTTLS still needs a TLS network processor.
+        public var useNetworkFrameworkTLS: Bool = false;
 
         public var networkProcessorProviders: [NetworkProcessorProvider] = []
         
         public init() {}
         
-        public struct TcpKeepalive {
-            public var enable: Bool = true;
-            public var idle: Int = 60;
-            public var count: Int = 3;
-            public var interval: Int = 90;
-        }
     }
 }
 
